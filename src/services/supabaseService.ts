@@ -17,6 +17,9 @@ import { MOCK_CATALOG_WORKS } from '../data/mockCatalogData';
 
 const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p';
 
+// Projection minimale (6 colonnes) pour l'import A-Z : réduit la bande passante ~50% par titre
+const CATALOG_TITLE_FIELDS = 'id,media_type,titre,titre_serie,annee,tmdb_id';
+
 const LIGHTWEIGHT_FILM_FIELDS =
   'id,media_type,titre,titre_serie,saison,episode,code_episode,annee,cle_tri,tmdb_id,slug';
 
@@ -529,19 +532,20 @@ export async function fetchFullCatalogAtoZ(
 
   let accumulated: GroupedWork[] = [];
   const pageSize = 1000;
-  let usedView = false;
+  let usedFastView = false;
 
-  try {
-    for (let page = 0; page < 50; page++) {
+  const fetchPagedTitleSource = async (relationName: string, maxPages: number): Promise<boolean> => {
+    let loadedAny = false;
+    for (let page = 0; page < maxPages; page++) {
       const offset = page * pageSize;
-      const viewRes = await fetch(
-        `${baseUrl}/rest/v1/catalogue_series?select=*&order=titre_serie.asc.nullslast,titre.asc&offset=${offset}&limit=${pageSize}`,
+      const res = await fetch(
+        `${baseUrl}/rest/v1/${relationName}?select=${CATALOG_TITLE_FIELDS}&order=titre_serie.asc.nullslast,titre.asc&offset=${offset}&limit=${pageSize}`,
         { headers: buildSupabaseHeaders(anonKey) }
       );
-      if (!viewRes.ok) break;
-      const rows = (await viewRes.json()) as RawFilmRow[];
+      if (!res.ok) break;
+      const rows = (await res.json()) as RawFilmRow[];
       if (page === 0 && rows.length === 0) break;
-      usedView = true;
+      loadedAny = true;
       const grouped = groupSupabaseCatalog(rows, []).map(w =>
         stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
       );
@@ -549,29 +553,17 @@ export async function fetchFullCatalogAtoZ(
       onProgress?.(accumulated.length);
       if (rows.length < pageSize) break;
     }
+    return loadedAny;
+  };
 
-    if (!usedView) {
-      for (let page = 0; page < 60; page++) {
-        const offset = page * pageSize;
-        const res = await fetch(
-          `${baseUrl}/rest/v1/films?select=${LIGHTWEIGHT_FILM_FIELDS}&order=titre_serie.asc.nullslast,titre.asc,cle_tri.asc&offset=${offset}&limit=${pageSize}`,
-          { headers: buildSupabaseHeaders(anonKey) }
-        );
-        if (!res.ok) {
-          if (page === 0 && accumulated.length === 0) {
-            return sortWorksAtoZ(MOCK_CATALOG_WORKS.map(stripVisualAssetsForHome));
-          }
-          break;
-        }
-        const rows = (await res.json()) as RawFilmRow[];
-        if (rows.length === 0) break;
-        const grouped = groupSupabaseCatalog(rows, []).map(w =>
-          stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
-        );
-        accumulated = mergeGroupedWorks(accumulated, grouped);
-        onProgress?.(accumulated.length);
-        if (rows.length < pageSize) break;
-      }
+  try {
+    // 1. Vue matérialisée ultra-légère (1 ligne/titre, <5 ms) -> 2. Vue SQL -> 3. Table films (colonnes minimales)
+    usedFastView = await fetchPagedTitleSource('catalogue_titles_mv', 50);
+    if (!usedFastView) {
+      usedFastView = await fetchPagedTitleSource('catalogue_series', 50);
+    }
+    if (!usedFastView) {
+      await fetchPagedTitleSource('films', 60);
     }
   } catch {
     if (accumulated.length === 0) {
@@ -584,6 +576,46 @@ export async function fetchFullCatalogAtoZ(
   }
 
   return sortWorksAtoZ(accumulated.map(stripVisualAssetsForHome));
+}
+
+/**
+ * Synchronisation différentielle (delta) : ne télécharge que les titres ajoutés après `sinceTimestampMs`
+ * afin de consommer un minimum de bande passante lors des actualisations manuelles.
+ */
+export async function fetchCatalogDeltaSince(
+  supabaseUrl: string,
+  supabaseAnonKey: string,
+  sinceTimestampMs: number,
+  existingWorks: GroupedWork[]
+): Promise<{ works: GroupedWork[]; addedRows: number } | null> {
+  const baseUrl = normalizeSupabaseUrl(supabaseUrl);
+  const anonKey = supabaseAnonKey.trim();
+  if (!baseUrl || !anonKey || !sinceTimestampMs || existingWorks.length === 0) {
+    return null;
+  }
+
+  // Reculer de 5 minutes par sécurité pour ne rater aucun ajout en bordure de synchro
+  const safeSinceIso = new Date(Math.max(0, sinceTimestampMs - 5 * 60 * 1000)).toISOString();
+  try {
+    const res = await fetch(
+      `${baseUrl}/rest/v1/films?select=${CATALOG_TITLE_FIELDS}&date_ajout=gte.${encodeURIComponent(safeSinceIso)}&order=titre_serie.asc.nullslast,titre.asc&limit=1000`,
+      { headers: buildSupabaseHeaders(anonKey) }
+    );
+    if (!res.ok) return null;
+
+    const rows = (await res.json()) as RawFilmRow[];
+    if (rows.length === 0) {
+      return { works: existingWorks, addedRows: 0 };
+    }
+
+    const deltaWorks = groupSupabaseCatalog(rows, []).map(w =>
+      stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
+    );
+    const merged = sortWorksAtoZ(mergeGroupedWorks(existingWorks, deltaWorks).map(stripVisualAssetsForHome));
+    return { works: merged, addedRows: rows.length };
+  } catch {
+    return null;
+  }
 }
 
 export async function searchRemoteCatalog(

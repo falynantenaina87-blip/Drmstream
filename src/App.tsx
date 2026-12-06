@@ -9,6 +9,7 @@ import {
   PlaybackProgress
 } from './types';
 import {
+  fetchCatalogDeltaSince,
   fetchDramaDiscoverySpotlight,
   fetchFullCatalogAtoZ,
   fetchLecteursForFilmIds,
@@ -162,24 +163,36 @@ export default function App() {
     async (forceResync = false) => {
       setCatalogError(null);
 
-      if (!forceResync) {
-        const cached = await loadCachedCatalog();
-        if (cached && cached.synced && cached.works.length > 0) {
-          const sorted = sortWorksAtoZ(cached.works.map(stripVisualAssetsForHome));
-          setGroupedWorks(sorted);
-          void loadDiscovery(sorted);
-          return;
-        }
+      const cached = await loadCachedCatalog();
+      if (!forceResync && cached && cached.synced && cached.works.length > 0) {
+        const sorted = sortWorksAtoZ(cached.works.map(stripVisualAssetsForHome));
+        setGroupedWorks(sorted);
+        void loadDiscovery(sorted);
+        return;
       }
 
       setIsLoadingCatalog(true);
-      setSyncStatusText('Préparation du catalogue…');
+      setSyncStatusText('Vérification des nouveautés…');
       try {
         let allWorks: GroupedWork[] = [];
         if (SUPABASE_URL && SUPABASE_KEY) {
-          allWorks = await fetchFullCatalogAtoZ(SUPABASE_URL, SUPABASE_KEY, count => {
-            setSyncStatusText(`Chargement du catalogue… (${count} dramas)`);
-          });
+          if (forceResync && cached && cached.synced && cached.works.length > 0 && cached.syncedAt) {
+            const delta = await fetchCatalogDeltaSince(
+              SUPABASE_URL,
+              SUPABASE_KEY,
+              cached.syncedAt,
+              cached.works
+            );
+            if (delta) {
+              allWorks = delta.works;
+            }
+          }
+          if (allWorks.length === 0) {
+            setSyncStatusText('Préparation du catalogue…');
+            allWorks = await fetchFullCatalogAtoZ(SUPABASE_URL, SUPABASE_KEY, count => {
+              setSyncStatusText(`Chargement du catalogue… (${count} dramas)`);
+            });
+          }
         }
         if (allWorks.length === 0) {
           allWorks = MOCK_CATALOG_WORKS;
