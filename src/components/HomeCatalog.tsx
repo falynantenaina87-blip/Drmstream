@@ -22,6 +22,7 @@ interface HomeCatalogProps {
   searchQuery: string;
   onSelectWork: (work: GroupedWork) => void;
   isLoading: boolean;
+  isSupabaseConfigured: boolean;
   syncStatusText?: string | null;
   error: string | null;
   onRetry: () => void;
@@ -104,6 +105,7 @@ export const HomeCatalog: React.FC<HomeCatalogProps> = ({
   searchQuery,
   onSelectWork,
   isLoading,
+  isSupabaseConfigured,
   syncStatusText,
   error,
   onRetry,
@@ -180,10 +182,12 @@ export const HomeCatalog: React.FC<HomeCatalogProps> = ({
           </div>
           <div className="space-y-1.5">
             <h2 className="font-display text-xl font-bold text-white">
-              Aucun drama disponible
+              {isSupabaseConfigured ? 'Catalogue vide' : 'Supabase non connecté'}
             </h2>
             <p className="text-sm text-zinc-400">
-              Vérifiez votre connexion internet et actualisez le catalogue.
+              {isSupabaseConfigured
+                ? 'Supabase est connecté, mais aucune fiche drama n’a été trouvée dans votre base de données.'
+                : 'Aucune donnée de démonstration affichée. Renseignez VITE_SUPABASE_URL et VITE_SUPABASE_ANON_KEY dans votre environnement pour importer votre catalogue.'}
             </p>
           </div>
           <button
@@ -192,7 +196,7 @@ export const HomeCatalog: React.FC<HomeCatalogProps> = ({
             className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
           >
             <RefreshCw className="w-4 h-4" />
-            <span>Actualiser</span>
+            <span>{isSupabaseConfigured ? 'Actualiser' : 'Vérifier la connexion'}</span>
           </button>
         </div>
       </div>

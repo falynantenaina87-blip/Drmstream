@@ -1097,6 +1097,52 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '512kb' }));
 
+  app.get('/api/runtime-config', (_req, res) => {
+    const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+    const supabaseAnonKey = (
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      ''
+    ).trim();
+    const hasTmdb = Boolean(
+      (process.env.VITE_TMDB_API_KEY || process.env.TMDB_API_KEY || '').trim()
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      supabaseUrl,
+      supabaseAnonKey,
+      tmdbEnabled: hasTmdb
+    });
+  });
+
+  app.get('/api/tmdb-proxy', async (req, res) => {
+    const apiKey = (process.env.VITE_TMDB_API_KEY || process.env.TMDB_API_KEY || '').trim();
+    if (!apiKey) {
+      return res.status(404).json({ error: 'TMDB non configuré' });
+    }
+    const rawPath = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+    if (!rawPath.startsWith('/') || rawPath.startsWith('//') || rawPath.includes('://')) {
+      return res.status(400).json({ error: 'Chemin TMDB invalide' });
+    }
+    const isBearer = apiKey.length > 40 || apiKey.startsWith('eyJ');
+    const url = isBearer
+      ? `https://api.themoviedb.org/3${rawPath}`
+      : `https://api.themoviedb.org/3${rawPath}${rawPath.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(apiKey)}`;
+    try {
+      const upstream = await fetch(url, {
+        headers: isBearer
+          ? { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' }
+          : { Accept: 'application/json' }
+      });
+      const text = await upstream.text();
+      res.status(upstream.status);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.send(text);
+    } catch {
+      res.status(502).json({ error: 'TMDB injoignable' });
+    }
+  });
+
   // Multi-Robot Concurrent Iframe & Stream Detector (inspects BOTH active and dead links, filters ads & Cloudflare)
   app.post('/api/detect-streams', async (req, res) => {
     const body = req.body as {

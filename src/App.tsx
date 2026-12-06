@@ -15,10 +15,13 @@ import {
   fetchLecteursForFilmIds,
   fetchSingleWorkTmdbPoster,
   hydrateWorkEpisodesOnly,
-  isDirectMediaUrl
+  isDirectMediaUrl,
+  resolveRuntimeConfig,
+  RuntimeSupabaseConfig
 } from './services/supabaseService';
 import { mergeLecteursIntoEpisode } from './utils/catalogLogic';
 import {
+  clearCachedCatalog,
   loadCachedCatalog,
   saveCachedCatalog,
   sortWorksAtoZ,
@@ -47,7 +50,6 @@ import {
   revokeAllActiveOfflineUrls,
   storeOfflineChunk
 } from './utils/heavyOfflineStorage';
-import { MOCK_CATALOG_WORKS } from './data/mockCatalogData';
 import { IntroSplash } from './components/IntroSplash';
 import { Navbar, NavSection } from './components/Navbar';
 import { HomeCatalog } from './components/HomeCatalog';
@@ -60,9 +62,9 @@ const PROGRESS_STORAGE_KEY = 'dramastream_playback_progress';
 const DOWNLOADS_STORAGE_KEY = 'dramastream_downloads';
 const VIEW_MODE_STORAGE_KEY = 'dramastream_view_mode';
 
-const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
-const SUPABASE_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
-const TMDB_API_KEY = (import.meta.env.VITE_TMDB_API_KEY ?? '').trim();
+const BUILD_SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
+const BUILD_SUPABASE_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
+const BUILD_TMDB_API_KEY = (import.meta.env.VITE_TMDB_API_KEY ?? '').trim();
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
@@ -92,6 +94,15 @@ export default function App() {
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
   const [syncStatusText, setSyncStatusText] = useState<string | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [isSupabaseConfigured, setIsSupabaseConfigured] = useState<boolean>(
+    Boolean(BUILD_SUPABASE_URL && BUILD_SUPABASE_KEY)
+  );
+
+  const runtimeConfigRef = useRef<RuntimeSupabaseConfig>({
+    supabaseUrl: BUILD_SUPABASE_URL,
+    supabaseAnonKey: BUILD_SUPABASE_KEY,
+    tmdbApiKey: BUILD_TMDB_API_KEY
+  });
 
   const [selectedWork, setSelectedWork] = useState<GroupedWork | null>(null);
   const [activeEpisodeContext, setActiveEpisodeContext] = useState<{
@@ -148,13 +159,13 @@ export default function App() {
     }
   }, [downloads]);
 
-  const loadDiscovery = useCallback(async (worksList: GroupedWork[]) => {
+  const loadDiscovery = useCallback(async (worksList: GroupedWork[], tmdbKey: string) => {
     if (worksList.length === 0) {
       setPopularWorks([]);
       setNewestWorks([]);
       return;
     }
-    const spotlight = await fetchDramaDiscoverySpotlight(worksList, TMDB_API_KEY);
+    const spotlight = await fetchDramaDiscoverySpotlight(worksList, tmdbKey);
     setPopularWorks(spotlight.popular);
     setNewestWorks(spotlight.newest);
   }, []);
@@ -162,49 +173,78 @@ export default function App() {
   const loadCatalogInitial = useCallback(
     async (forceResync = false) => {
       setCatalogError(null);
-
-      const cached = await loadCachedCatalog();
-      if (!forceResync && cached && cached.synced && cached.works.length > 0) {
-        const sorted = sortWorksAtoZ(cached.works.map(stripVisualAssetsForHome));
-        setGroupedWorks(sorted);
-        void loadDiscovery(sorted);
-        return;
-      }
-
       setIsLoadingCatalog(true);
-      setSyncStatusText('Vérification des nouveautés…');
+      setSyncStatusText('Vérification de la connexion Supabase…');
+
       try {
+        const cfg = await resolveRuntimeConfig(
+          BUILD_SUPABASE_URL,
+          BUILD_SUPABASE_KEY,
+          BUILD_TMDB_API_KEY
+        );
+        runtimeConfigRef.current = cfg;
+
+        const configured = Boolean(cfg.supabaseUrl && cfg.supabaseAnonKey);
+        setIsSupabaseConfigured(configured);
+
+        if (!configured) {
+          await clearCachedCatalog();
+          setGroupedWorks([]);
+          setPopularWorks([]);
+          setNewestWorks([]);
+          return;
+        }
+
+        const cached = await loadCachedCatalog(cfg.supabaseUrl);
+        if (!forceResync && cached && cached.synced && cached.works.length > 0) {
+          const sorted = sortWorksAtoZ(cached.works.map(stripVisualAssetsForHome));
+          setGroupedWorks(sorted);
+          void loadDiscovery(sorted, cfg.tmdbApiKey);
+          return;
+        }
+
+        setSyncStatusText('Vérification des nouveautés…');
         let allWorks: GroupedWork[] = [];
-        if (SUPABASE_URL && SUPABASE_KEY) {
-          if (forceResync && cached && cached.synced && cached.works.length > 0 && cached.syncedAt) {
-            const delta = await fetchCatalogDeltaSince(
-              SUPABASE_URL,
-              SUPABASE_KEY,
-              cached.syncedAt,
-              cached.works
-            );
-            if (delta) {
-              allWorks = delta.works;
-            }
-          }
-          if (allWorks.length === 0) {
-            setSyncStatusText('Préparation du catalogue…');
-            allWorks = await fetchFullCatalogAtoZ(SUPABASE_URL, SUPABASE_KEY, count => {
-              setSyncStatusText(`Chargement du catalogue… (${count} dramas)`);
-            });
+        if (forceResync && cached && cached.synced && cached.works.length > 0 && cached.syncedAt) {
+          const delta = await fetchCatalogDeltaSince(
+            cfg.supabaseUrl,
+            cfg.supabaseAnonKey,
+            cached.syncedAt,
+            cached.works
+          );
+          if (delta) {
+            allWorks = delta.works;
           }
         }
+
         if (allWorks.length === 0) {
-          allWorks = MOCK_CATALOG_WORKS;
+          setSyncStatusText('Importation du catalogue Supabase…');
+          allWorks = await fetchFullCatalogAtoZ(cfg.supabaseUrl, cfg.supabaseAnonKey, count => {
+            setSyncStatusText(`Importation du catalogue… (${count} dramas)`);
+          });
         }
+
+        if (allWorks.length === 0) {
+          await clearCachedCatalog();
+          setGroupedWorks([]);
+          setPopularWorks([]);
+          setNewestWorks([]);
+          return;
+        }
+
         const cleanHomeWorks = sortWorksAtoZ(allWorks.map(stripVisualAssetsForHome));
-        await saveCachedCatalog(cleanHomeWorks, true);
+        await saveCachedCatalog(cleanHomeWorks, true, cfg.supabaseUrl);
         setGroupedWorks(cleanHomeWorks);
-        void loadDiscovery(cleanHomeWorks);
+        void loadDiscovery(cleanHomeWorks, cfg.tmdbApiKey);
       } catch (err) {
-        const cleanHomeWorks = sortWorksAtoZ(MOCK_CATALOG_WORKS.map(stripVisualAssetsForHome));
-        setGroupedWorks(cleanHomeWorks);
-        void loadDiscovery(cleanHomeWorks);
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Impossible de charger le catalogue depuis Supabase.';
+        setCatalogError(message);
+        setGroupedWorks([]);
+        setPopularWorks([]);
+        setNewestWorks([]);
       } finally {
         setSyncStatusText(null);
         setIsLoadingCatalog(false);
@@ -219,6 +259,7 @@ export default function App() {
 
   const handleSelectWork = useCallback(
     async (work: GroupedWork) => {
+      const { supabaseUrl, supabaseAnonKey, tmdbApiKey } = runtimeConfigRef.current;
       const cleanStart = stripVisualAssetsForHome(work);
       selectedWorkIdRef.current = cleanStart.id;
       setSelectedWork({
@@ -231,9 +272,9 @@ export default function App() {
 
       if (!work.episodesCached || work.episodes.length === 0) {
         try {
-          const hydrated = await hydrateWorkEpisodesOnly(SUPABASE_URL, SUPABASE_KEY, cleanStart);
+          const hydrated = await hydrateWorkEpisodesOnly(supabaseUrl, supabaseAnonKey, cleanStart);
           workWithEpisodes = stripVisualAssetsForHome({ ...hydrated, episodesCached: true });
-          await updateCachedWorkEpisodes(workWithEpisodes);
+          await updateCachedWorkEpisodes(workWithEpisodes, supabaseUrl);
           setGroupedWorks(prev =>
             prev.map(w => (w.id === workWithEpisodes.id ? workWithEpisodes : w))
           );
@@ -256,7 +297,7 @@ export default function App() {
             poster_url: work.poster_url || '',
             backdrop_url: work.backdrop_url || ''
           },
-          TMDB_API_KEY
+          tmdbApiKey
         );
         if (selectedWorkIdRef.current === withDetailPoster.id) {
           setSelectedWork(withDetailPoster);
@@ -270,6 +311,7 @@ export default function App() {
 
   const ensureSeasonLecteurs = useCallback(
     async (work: GroupedWork, _season: number, seasonEpisodes: GroupedEpisode[]) => {
+      const { supabaseUrl, supabaseAnonKey } = runtimeConfigRef.current;
       const filmIds = Array.from(
         new Set(
           seasonEpisodes
@@ -279,7 +321,7 @@ export default function App() {
       );
       if (filmIds.length === 0) return;
       try {
-        const rows = await fetchLecteursForFilmIds(SUPABASE_URL, SUPABASE_KEY, filmIds);
+        const rows = await fetchLecteursForFilmIds(supabaseUrl, supabaseAnonKey, filmIds);
         const applySeasonRows = (w: GroupedWork): GroupedWork => {
           if (w.id !== work.id) return w;
           const updatedEpisodes = w.episodes.map(ep => {
@@ -295,7 +337,7 @@ export default function App() {
         );
         setSelectedWork(prev => (prev ? applySeasonRows(prev) : prev));
         const updatedHome = stripVisualAssetsForHome(applySeasonRows(work));
-        void updateCachedWorkEpisodes(updatedHome);
+        void updateCachedWorkEpisodes(updatedHome, supabaseUrl);
       } catch {
         // Ignorer erreur ponctuelle
       }
@@ -305,11 +347,12 @@ export default function App() {
 
   const ensureEpisodeLecteurs = useCallback(
     async (workId: string, episode: GroupedEpisode): Promise<GroupedEpisode> => {
+      const { supabaseUrl, supabaseAnonKey } = runtimeConfigRef.current;
       if (episode.lecteursLoaded || episode.sourceFilmIds.length === 0) {
         return episode;
       }
       try {
-        const rows = await fetchLecteursForFilmIds(SUPABASE_URL, SUPABASE_KEY, episode.sourceFilmIds);
+        const rows = await fetchLecteursForFilmIds(supabaseUrl, supabaseAnonKey, episode.sourceFilmIds);
         const updatedEp = mergeLecteursIntoEpisode(episode, rows);
         setGroupedWorks(prev =>
           prev.map(w =>
@@ -935,7 +978,8 @@ export default function App() {
     );
     if (missingIds.length > 0) {
       try {
-        const fetchedRows = await fetchLecteursForFilmIds(SUPABASE_URL, SUPABASE_KEY, missingIds);
+        const { supabaseUrl, supabaseAnonKey } = runtimeConfigRef.current;
+        const fetchedRows = await fetchLecteursForFilmIds(supabaseUrl, supabaseAnonKey, missingIds);
         hydratedEpisodes = episodes.map(ep => {
           const epIdSet = new Set(ep.sourceFilmIds);
           const matching = fetchedRows.filter(r => epIdSet.has(String(r.film_id ?? '').trim()));
@@ -1186,6 +1230,7 @@ export default function App() {
             searchQuery={searchQuery}
             onSelectWork={handleSelectWork}
             isLoading={isLoadingCatalog}
+            isSupabaseConfigured={isSupabaseConfigured}
             syncStatusText={syncStatusText}
             error={catalogError}
             onRetry={() => loadCatalogInitial(true)}

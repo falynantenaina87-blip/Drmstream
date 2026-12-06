@@ -13,7 +13,6 @@ import {
   smartSearchWorks
 } from '../utils/catalogLogic';
 import { sortWorksAtoZ, stripVisualAssetsForHome } from '../utils/catalogCache';
-import { MOCK_CATALOG_WORKS } from '../data/mockCatalogData';
 
 const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p';
 
@@ -26,13 +25,72 @@ const LIGHTWEIGHT_FILM_FIELDS =
 const LIGHTWEIGHT_LECTEUR_FIELDS =
   'id,film_id,nom_serveur,fournisseur,url_iframe,langue,statut,qualite';
 
-const DISCOVERY_CACHE_KEY = 'dramastream_discovery_cache_v1';
+const DISCOVERY_CACHE_KEY = 'dramastream_discovery_cache_v2';
 const DISCOVERY_TTL_MS = 6 * 60 * 60 * 1000;
 const LECTEURS_MEM_CACHE = new Map<string, { fetchedAt: number; rows: RawLecteurRow[] }>();
 const LECTEURS_TTL_MS = 30 * 60 * 1000;
 
+export const SERVER_TMDB_PROXY_TOKEN = '__SERVER_PROXY__';
+
+export interface RuntimeSupabaseConfig {
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+  tmdbApiKey: string;
+}
+
+export async function resolveRuntimeConfig(
+  buildUrl: string,
+  buildKey: string,
+  buildTmdbKey: string
+): Promise<RuntimeSupabaseConfig> {
+  const cleanBuildUrl = buildUrl.trim();
+  const cleanBuildKey = buildKey.trim();
+  const cleanBuildTmdb = buildTmdbKey.trim();
+
+  if (cleanBuildUrl && cleanBuildKey && cleanBuildTmdb) {
+    return {
+      supabaseUrl: cleanBuildUrl,
+      supabaseAnonKey: cleanBuildKey,
+      tmdbApiKey: cleanBuildTmdb
+    };
+  }
+
+  try {
+    const res = await fetch('/api/runtime-config', { cache: 'no-store' });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        supabaseUrl?: string;
+        supabaseAnonKey?: string;
+        tmdbEnabled?: boolean;
+      };
+      return {
+        supabaseUrl: cleanBuildUrl || (data.supabaseUrl || '').trim(),
+        supabaseAnonKey: cleanBuildKey || (data.supabaseAnonKey || '').trim(),
+        tmdbApiKey: cleanBuildTmdb || (data.tmdbEnabled ? SERVER_TMDB_PROXY_TOKEN : '')
+      };
+    }
+  } catch {
+    // Hors serveur Node (ex: WebView Android autonome) : utiliser uniquement les variables Vite
+  }
+
+  return {
+    supabaseUrl: cleanBuildUrl,
+    supabaseAnonKey: cleanBuildKey,
+    tmdbApiKey: cleanBuildTmdb
+  };
+}
+
 function normalizeSupabaseUrl(rawUrl: string): string {
   return rawUrl.trim().replace(/\/+$/, '');
+}
+
+function isValidHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function buildSupabaseHeaders(anonKey: string, extra?: Record<string, string>): HeadersInit {
@@ -61,6 +119,10 @@ function formatInFilterList(ids: string[]): string {
     .join(',');
 }
 
+function quotePostgrestValue(raw: string): string {
+  return `"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
 function normalizeMatchKey(raw: string): string {
   return cleanTitleForSearch(raw)
     .toLowerCase()
@@ -70,21 +132,60 @@ function normalizeMatchKey(raw: string): string {
     .trim();
 }
 
+async function readSupabaseErrorHint(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text) return '';
+    const parsed = JSON.parse(text) as { message?: string; hint?: string; code?: string };
+    return parsed.message || parsed.hint || parsed.code || '';
+  } catch {
+    return '';
+  }
+}
+
+function formatSupabaseHttpError(status: number, detail?: string): string {
+  if (status === 401 || status === 403) {
+    return `Accès Supabase refusé (HTTP ${status}). Vérifiez votre clé anon et les politiques RLS.`;
+  }
+  if (status === 404) {
+    return 'Table « films » introuvable dans Supabase. Exécutez supabase/schema.sql.';
+  }
+  if (status >= 500) {
+    return `Le serveur Supabase est temporairement indisponible (HTTP ${status}).`;
+  }
+  return detail ? `Erreur Supabase (HTTP ${status}) : ${detail}` : `Erreur Supabase (HTTP ${status}).`;
+}
+
 async function tmdbFetchJson(
   pathWithParams: string,
   apiKey: string
 ): Promise<{ status: number; data: Record<string, unknown> | null }> {
-  const isBearer = apiKey.length > 40 || apiKey.startsWith('eyJ');
+  const cleanKey = apiKey.trim();
+  if (!cleanKey) return { status: 0, data: null };
+
+  if (cleanKey === SERVER_TMDB_PROXY_TOKEN) {
+    try {
+      const res = await fetch(`/api/tmdb-proxy?path=${encodeURIComponent(pathWithParams)}`, {
+        headers: { Accept: 'application/json' }
+      });
+      if (!res.ok) return { status: res.status, data: null };
+      return { status: res.status, data: (await res.json()) as Record<string, unknown> };
+    } catch {
+      return { status: 0, data: null };
+    }
+  }
+
+  const isBearer = cleanKey.length > 40 || cleanKey.startsWith('eyJ');
   const url = isBearer
     ? `https://api.themoviedb.org/3${pathWithParams}`
     : `https://api.themoviedb.org/3${pathWithParams}${
         pathWithParams.includes('?') ? '&' : '?'
-      }api_key=${encodeURIComponent(apiKey)}`;
+      }api_key=${encodeURIComponent(cleanKey)}`;
 
   try {
     const res = await fetch(url, {
       headers: isBearer
-        ? { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' }
+        ? { Authorization: `Bearer ${cleanKey}`, Accept: 'application/json' }
         : { Accept: 'application/json' }
     });
     if (!res.ok) return { status: res.status, data: null };
@@ -106,6 +207,9 @@ export async function checkConnectionStatus(
   const supabasePromise: Promise<ServiceCheckResult> = (async () => {
     if (!baseUrl || !anonKey) {
       return { status: 'not_configured', detail: 'Non configuré' };
+    }
+    if (!isValidHttpUrl(baseUrl)) {
+      return { status: 'error', detail: 'URL Supabase invalide' };
     }
     try {
       const res = await fetch(`${baseUrl}/rest/v1/films?select=id&limit=1`, {
@@ -267,18 +371,6 @@ export async function fetchSingleWorkTmdbPoster(
     }
   }
 
-  if (!poster || !backdrop) {
-    const mockMatch = MOCK_CATALOG_WORKS.find(
-      m => m.id === work.id || m.titre_serie.toLowerCase() === work.titre_serie.toLowerCase()
-    );
-    if (mockMatch) {
-      poster = poster || mockMatch.poster_url;
-      backdrop = backdrop || mockMatch.backdrop_url;
-      synopsis = synopsis || mockMatch.synopsis;
-      rating = rating || mockMatch.rating;
-    }
-  }
-
   if (!poster && !backdrop && !synopsis) return work;
   return {
     ...work,
@@ -375,8 +467,8 @@ function matchDiscoveryItems(
 }
 
 /**
- * Récupère les sections « Populaires » et « Nouveautés » dramas (TMDB si configuré, sinon catalogue mock / local)
- * avec mise en cache de 6h, puis croise avec le catalogue local A–Z.
+ * Récupère les sections « Populaires » et « Nouveautés » dramas depuis TMDB (si configuré)
+ * avec mise en cache de 6h, puis croise exclusivement avec le catalogue Supabase réel.
  */
 export async function fetchDramaDiscoverySpotlight(
   works: GroupedWork[],
@@ -428,9 +520,10 @@ export async function fetchDramaDiscoverySpotlight(
           const backdropPath = typeof r.backdrop_path === 'string' ? r.backdrop_path : '';
           const firstAir = typeof r.first_air_date === 'string' ? r.first_air_date : '';
           const year = firstAir ? Number(firstAir.slice(0, 4)) : undefined;
-          const vote = typeof r.vote_average === 'number' && r.vote_average > 0
-            ? Math.round(r.vote_average * 10) / 10
-            : undefined;
+          const vote =
+            typeof r.vote_average === 'number' && r.vote_average > 0
+              ? Math.round(r.vote_average * 10) / 10
+              : undefined;
           return {
             titles: [
               typeof r.name === 'string' ? r.name : '',
@@ -456,37 +549,26 @@ export async function fetchDramaDiscoverySpotlight(
         }
       }
     } catch {
-      // Hors-ligne ou TMDB indisponible : repli local
+      // Hors-ligne ou TMDB indisponible : classement sur le catalogue réel uniquement
     }
   }
 
   let popular = matchDiscoveryItems(popularFeed, works, 16, 'popular');
   let newest = matchDiscoveryItems(newestFeed, works, 16, 'new');
 
-  // Enrichir avec les métadonnées locales de référence si disponibles
-  const mockByKey = new Map(
-    MOCK_CATALOG_WORKS.map(m => [normalizeMatchKey(m.titre_serie), m])
-  );
-  const enrichFromMock = (w: GroupedWork): GroupedWork => {
-    if (w.poster_url) return w;
-    const m = mockByKey.get(normalizeMatchKey(w.titre_serie));
-    if (!m) return stripVisualAssetsForHome(w);
-    return {
-      ...w,
-      poster_url: m.poster_url,
-      backdrop_url: m.backdrop_url,
-      rating: w.rating || m.rating
-    };
-  };
-
   if (popular.length < 8) {
     const used = new Set(popular.map(w => w.id));
     const fallbackPop = [...works]
       .filter(w => !used.has(w.id))
-      .sort((a, b) => (a.popularRank ?? 999) - (b.popularRank ?? 999) || b.rating - a.rating || b.seasons.length - a.seasons.length)
+      .sort(
+        (a, b) =>
+          (a.popularRank ?? 999) - (b.popularRank ?? 999) ||
+          b.rating - a.rating ||
+          b.seasons.length - a.seasons.length
+      )
       .slice(0, 16 - popular.length)
       .map((w, idx) => ({
-        ...enrichFromMock(w),
+        ...stripVisualAssetsForHome(w),
         isPopular: true,
         popularRank: popular.length + idx + 1
       }));
@@ -499,7 +581,7 @@ export async function fetchDramaDiscoverySpotlight(
       .filter(w => !used.has(w.id))
       .sort((a, b) => (b.isNew ? 1 : 0) - (a.isNew ? 1 : 0) || b.release_year - a.release_year)
       .slice(0, 16 - newest.length)
-      .map(w => ({ ...enrichFromMock(w), isNew: true }));
+      .map(w => ({ ...stripVisualAssetsForHome(w), isNew: true }));
     newest = [...newest, ...fallbackNew];
   }
 
@@ -516,8 +598,8 @@ export interface CatalogPageResult {
 }
 
 /**
- * Synchronise tous les dramas disponibles de A à Z depuis Supabase (zéro affiche sur l'accueil).
- * Si Supabase n'est pas configuré ou indisponible, bascule de manière transparente sur le catalogue mock local.
+ * Synchronise tous les titres disponibles de A à Z depuis Supabase (zéro affiche sur l'accueil).
+ * Lève une erreur explicite si Supabase est mal configuré ou inaccessible.
  */
 export async function fetchFullCatalogAtoZ(
   supabaseUrl: string,
@@ -527,24 +609,75 @@ export async function fetchFullCatalogAtoZ(
   const baseUrl = normalizeSupabaseUrl(supabaseUrl);
   const anonKey = supabaseAnonKey.trim();
   if (!baseUrl || !anonKey) {
-    return sortWorksAtoZ(MOCK_CATALOG_WORKS.map(stripVisualAssetsForHome));
+    return [];
+  }
+  if (!isValidHttpUrl(baseUrl)) {
+    throw new Error('URL Supabase invalide. Vérifiez VITE_SUPABASE_URL.');
   }
 
   let accumulated: GroupedWork[] = [];
   const pageSize = 1000;
-  let usedFastView = false;
 
-  const fetchPagedTitleSource = async (relationName: string, maxPages: number): Promise<boolean> => {
+  const fetchPagedTitleSource = async (
+    relationName: string,
+    maxPages: number,
+    required: boolean
+  ): Promise<boolean> => {
     let loadedAny = false;
+    let useWildcardSelect = false;
+
     for (let page = 0; page < maxPages; page++) {
       const offset = page * pageSize;
-      const res = await fetch(
-        `${baseUrl}/rest/v1/${relationName}?select=${CATALOG_TITLE_FIELDS}&order=titre_serie.asc.nullslast,titre.asc&offset=${offset}&limit=${pageSize}`,
-        { headers: buildSupabaseHeaders(anonKey) }
-      );
-      if (!res.ok) break;
+      const buildUrl = (wildcard: boolean) =>
+        wildcard
+          ? `${baseUrl}/rest/v1/${relationName}?select=*&offset=${offset}&limit=${pageSize}`
+          : `${baseUrl}/rest/v1/${relationName}?select=${CATALOG_TITLE_FIELDS}&order=titre_serie.asc.nullslast,titre.asc&offset=${offset}&limit=${pageSize}`;
+
+      let res: Response;
+      try {
+        res = await fetch(buildUrl(useWildcardSelect), {
+          headers: buildSupabaseHeaders(anonKey)
+        });
+      } catch {
+        if (required) {
+          throw new Error('Impossible de joindre Supabase. Vérifiez VITE_SUPABASE_URL et votre connexion.');
+        }
+        return false;
+      }
+
+      if (res.status === 400 && !useWildcardSelect) {
+        useWildcardSelect = true;
+        try {
+          res = await fetch(buildUrl(true), {
+            headers: buildSupabaseHeaders(anonKey)
+          });
+        } catch {
+          if (required) {
+            throw new Error('Impossible de joindre Supabase. Vérifiez VITE_SUPABASE_URL et votre connexion.');
+          }
+          return false;
+        }
+      }
+
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          const detail = await readSupabaseErrorHint(res);
+          throw new Error(formatSupabaseHttpError(res.status, detail));
+        }
+        if (!required && res.status === 404) {
+          return false;
+        }
+        if (required) {
+          const detail = await readSupabaseErrorHint(res);
+          throw new Error(formatSupabaseHttpError(res.status, detail));
+        }
+        return false;
+      }
+
       const rows = (await res.json()) as RawFilmRow[];
-      if (page === 0 && rows.length === 0) break;
+      if (page === 0 && rows.length === 0) {
+        return false;
+      }
       loadedAny = true;
       const grouped = groupSupabaseCatalog(rows, []).map(w =>
         stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
@@ -556,23 +689,13 @@ export async function fetchFullCatalogAtoZ(
     return loadedAny;
   };
 
-  try {
-    // 1. Vue matérialisée ultra-légère (1 ligne/titre, <5 ms) -> 2. Vue SQL -> 3. Table films (colonnes minimales)
-    usedFastView = await fetchPagedTitleSource('catalogue_titles_mv', 50);
-    if (!usedFastView) {
-      usedFastView = await fetchPagedTitleSource('catalogue_series', 50);
-    }
-    if (!usedFastView) {
-      await fetchPagedTitleSource('films', 60);
-    }
-  } catch {
-    if (accumulated.length === 0) {
-      return sortWorksAtoZ(MOCK_CATALOG_WORKS.map(stripVisualAssetsForHome));
-    }
+  // 1. Vue matérialisée ultra-légère -> 2. Vue SQL -> 3. Table films (obligatoire si vues absentes/vides)
+  let loaded = await fetchPagedTitleSource('catalogue_titles_mv', 50, false);
+  if (!loaded) {
+    loaded = await fetchPagedTitleSource('catalogue_series', 50, false);
   }
-
-  if (accumulated.length === 0) {
-    return sortWorksAtoZ(MOCK_CATALOG_WORKS.map(stripVisualAssetsForHome));
+  if (!loaded) {
+    await fetchPagedTitleSource('films', 60, true);
   }
 
   return sortWorksAtoZ(accumulated.map(stripVisualAssetsForHome));
@@ -611,7 +734,9 @@ export async function fetchCatalogDeltaSince(
     const deltaWorks = groupSupabaseCatalog(rows, []).map(w =>
       stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
     );
-    const merged = sortWorksAtoZ(mergeGroupedWorks(existingWorks, deltaWorks).map(stripVisualAssetsForHome));
+    const merged = sortWorksAtoZ(
+      mergeGroupedWorks(existingWorks, deltaWorks).map(stripVisualAssetsForHome)
+    );
     return { works: merged, addedRows: rows.length };
   } catch {
     return null;
@@ -626,44 +751,36 @@ export async function searchRemoteCatalog(
   const baseUrl = normalizeSupabaseUrl(supabaseUrl);
   const anonKey = supabaseAnonKey.trim();
   const clean = query.trim();
-  if (clean.length < 2) return [];
-
-  if (!baseUrl || !anonKey) {
-    return sortWorksAtoZ(
-      smartSearchWorks(MOCK_CATALOG_WORKS, clean).map(w =>
-        stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
-      )
-    );
+  if (clean.length < 2 || !baseUrl || !anonKey || !isValidHttpUrl(baseUrl)) {
+    return [];
   }
 
   try {
     const pattern = `*${clean.replace(/[(),*]/g, ' ').trim()}*`;
     const orExpr = encodeURIComponent(`(titre_serie.ilike.${pattern},titre.ilike.${pattern})`);
 
-    const res = await fetch(
+    let res = await fetch(
       `${baseUrl}/rest/v1/films?select=${LIGHTWEIGHT_FILM_FIELDS}&or=${orExpr}&order=titre_serie.asc.nullslast,titre.asc&limit=400`,
       {
         headers: buildSupabaseHeaders(anonKey)
       }
     );
-    if (!res.ok) {
-      return sortWorksAtoZ(
-        smartSearchWorks(MOCK_CATALOG_WORKS, clean).map(w =>
-          stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
-        )
+    if (res.status === 400) {
+      res = await fetch(
+        `${baseUrl}/rest/v1/films?select=*&or=${orExpr}&limit=400`,
+        {
+          headers: buildSupabaseHeaders(anonKey)
+        }
       );
     }
+    if (!res.ok) return [];
 
     const rows = (await res.json()) as RawFilmRow[];
     return sortWorksAtoZ(
       groupSupabaseCatalog(rows, []).map(w => stripVisualAssetsForHome({ ...w, type: w.type || 'drama' }))
     );
   } catch {
-    return sortWorksAtoZ(
-      smartSearchWorks(MOCK_CATALOG_WORKS, clean).map(w =>
-        stripVisualAssetsForHome({ ...w, type: w.type || 'drama' })
-      )
-    );
+    return [];
   }
 }
 
@@ -674,33 +791,33 @@ export async function hydrateWorkEpisodesOnly(
 ): Promise<GroupedWork> {
   const baseUrl = normalizeSupabaseUrl(supabaseUrl);
   const anonKey = supabaseAnonKey.trim();
-  const mockMatch = MOCK_CATALOG_WORKS.find(
-    m => m.id === work.id || m.titre_serie.toLowerCase() === work.titre_serie.toLowerCase()
-  );
 
-  if (!baseUrl || !anonKey) {
-    if (mockMatch) {
-      return {
-        ...work,
-        ...mockMatch,
-        poster_url: work.poster_url || mockMatch.poster_url,
-        backdrop_url: work.backdrop_url || mockMatch.backdrop_url,
-        episodesCached: true
-      };
-    }
+  if (!baseUrl || !anonKey || !isValidHttpUrl(baseUrl)) {
     return work;
   }
 
   let rows: RawFilmRow[] = [];
-  const encodedTitle = encodeURIComponent(work.titre_serie);
+  const quotedTitle = quotePostgrestValue(work.titre_serie);
+  const exactOrExpr = encodeURIComponent(`(titre_serie.eq.${quotedTitle},titre.eq.${quotedTitle})`);
 
   try {
+    let useWildcard = false;
     for (let page = 0; page < 5; page++) {
       const offset = page * 1000;
-      const res = await fetch(
-        `${baseUrl}/rest/v1/films?select=${LIGHTWEIGHT_FILM_FIELDS}&titre_serie=eq.${encodedTitle}&order=cle_tri.asc&offset=${offset}&limit=${1000}`,
-        { headers: buildSupabaseHeaders(anonKey) }
-      );
+      const buildExactUrl = (wildcard: boolean) =>
+        wildcard
+          ? `${baseUrl}/rest/v1/films?select=*&or=${exactOrExpr}&offset=${offset}&limit=1000`
+          : `${baseUrl}/rest/v1/films?select=${LIGHTWEIGHT_FILM_FIELDS}&or=${exactOrExpr}&order=cle_tri.asc&offset=${offset}&limit=1000`;
+
+      let res = await fetch(buildExactUrl(useWildcard), {
+        headers: buildSupabaseHeaders(anonKey)
+      });
+      if (res.status === 400 && !useWildcard) {
+        useWildcard = true;
+        res = await fetch(buildExactUrl(true), {
+          headers: buildSupabaseHeaders(anonKey)
+        });
+      }
       if (!res.ok) break;
       const batch = (await res.json()) as RawFilmRow[];
       rows.push(...batch);
@@ -712,10 +829,16 @@ export async function hydrateWorkEpisodesOnly(
       const orExpr = encodeURIComponent(
         `(titre_serie.ilike.*${cleanTitle}*,titre.ilike.*${cleanTitle}*)`
       );
-      const res = await fetch(
+      let res = await fetch(
         `${baseUrl}/rest/v1/films?select=${LIGHTWEIGHT_FILM_FIELDS}&or=${orExpr}&order=cle_tri.asc&limit=1000`,
         { headers: buildSupabaseHeaders(anonKey) }
       );
+      if (res.status === 400) {
+        res = await fetch(
+          `${baseUrl}/rest/v1/films?select=*&or=${orExpr}&limit=1000`,
+          { headers: buildSupabaseHeaders(anonKey) }
+        );
+      }
       if (res.ok) {
         rows = (await res.json()) as RawFilmRow[];
       }
@@ -724,21 +847,13 @@ export async function hydrateWorkEpisodesOnly(
     // Échec réseau
   }
 
-  if (rows.length === 0 && mockMatch) {
-    return {
-      ...work,
-      ...mockMatch,
-      poster_url: work.poster_url || mockMatch.poster_url,
-      backdrop_url: work.backdrop_url || mockMatch.backdrop_url,
-      episodesCached: true
-    };
-  }
-
   let baseWork: GroupedWork = stripVisualAssetsForHome({ ...work, type: work.type || 'drama' });
   if (rows.length > 0) {
-    const matching = groupSupabaseCatalog(rows, []).find(
-      w => w.id === work.id || w.titre_serie.toLowerCase() === work.titre_serie.toLowerCase()
-    );
+    const grouped = groupSupabaseCatalog(rows, []);
+    const matching =
+      grouped.find(
+        w => w.id === work.id || w.titre_serie.toLowerCase() === work.titre_serie.toLowerCase()
+      ) || grouped[0];
     if (matching) {
       baseWork = stripVisualAssetsForHome({
         ...matching,
@@ -765,9 +880,11 @@ export async function hydrateWorkEpisodesOnly(
   }
 
   if (lecteurRows.length > 0 && rows.length > 0) {
-    const regrouped = groupSupabaseCatalog(rows, lecteurRows).find(
-      w => w.id === baseWork.id || w.titre_serie.toLowerCase() === baseWork.titre_serie.toLowerCase()
-    );
+    const grouped = groupSupabaseCatalog(rows, lecteurRows);
+    const regrouped =
+      grouped.find(
+        w => w.id === baseWork.id || w.titre_serie.toLowerCase() === baseWork.titre_serie.toLowerCase()
+      ) || grouped[0];
     if (regrouped) {
       baseWork = stripVisualAssetsForHome({
         ...regrouped,
@@ -799,30 +916,8 @@ export async function fetchLecteursForFilmIds(
   const baseUrl = normalizeSupabaseUrl(supabaseUrl);
   const anonKey = supabaseAnonKey.trim();
   const cleanIds = Array.from(new Set(filmIds.map(id => id.trim()).filter(Boolean)));
-  if (cleanIds.length === 0) return [];
-
-  if (!baseUrl || !anonKey) {
-    const idSet = new Set(cleanIds);
-    const mockLecteurs: RawLecteurRow[] = [];
-    for (const mw of MOCK_CATALOG_WORKS) {
-      for (const ep of mw.episodes) {
-        if (ep.sourceFilmIds.some(fid => idSet.has(fid))) {
-          for (const lec of ep.lecteurs) {
-            mockLecteurs.push({
-              id: lec.id,
-              film_id: lec.film_id,
-              nom_serveur: lec.nom_serveur,
-              fournisseur: lec.fournisseur,
-              url_iframe: lec.url_iframe,
-              langue: lec.langue,
-              statut: lec.statut,
-              qualite: lec.qualite
-            });
-          }
-        }
-      }
-    }
-    return mockLecteurs;
+  if (cleanIds.length === 0 || !baseUrl || !anonKey || !isValidHttpUrl(baseUrl)) {
+    return [];
   }
 
   const cacheKey = [...cleanIds].sort().join(',');
@@ -832,15 +927,21 @@ export async function fetchLecteursForFilmIds(
   }
 
   const allLecteurs: RawLecteurRow[] = [];
+  let useWildcard = false;
   try {
     for (let i = 0; i < cleanIds.length; i += 50) {
       const chunk = cleanIds.slice(i, i + 50);
       const inList = formatInFilterList(chunk);
       if (!inList) continue;
-      const res = await fetch(
-        `${baseUrl}/rest/v1/lecteurs?select=${LIGHTWEIGHT_LECTEUR_FIELDS}&film_id=in.(${encodeURIComponent(inList)})&limit=1000`,
-        { headers: buildSupabaseHeaders(anonKey) }
-      );
+
+      const buildUrl = (wildcard: boolean) =>
+        `${baseUrl}/rest/v1/lecteurs?select=${wildcard ? '*' : LIGHTWEIGHT_LECTEUR_FIELDS}&film_id=in.(${encodeURIComponent(inList)})&limit=1000`;
+
+      let res = await fetch(buildUrl(useWildcard), { headers: buildSupabaseHeaders(anonKey) });
+      if (res.status === 400 && !useWildcard) {
+        useWildcard = true;
+        res = await fetch(buildUrl(true), { headers: buildSupabaseHeaders(anonKey) });
+      }
       if (res.ok) {
         const batch = (await res.json()) as RawLecteurRow[];
         allLecteurs.push(...batch);
@@ -866,3 +967,5 @@ export function isDirectMediaUrl(url: string): boolean {
     lower.includes('.mp4')
   );
 }
+
+export { smartSearchWorks };
