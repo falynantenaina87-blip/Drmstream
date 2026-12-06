@@ -68,16 +68,18 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses 2>/dev/null || yes | sdkmanager --licenses 2>/dev/null || true
 
-      - name: 🔑 Donner les droits d’exécution à Gradle
-        run: chmod +x gradlew
+      - name: 🔑 Normaliser et donner les droits d’exécution à Gradle
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
 
       - name: 🔨 Compiler l'APK Debug
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
-        run: ./gradlew assembleDebug --stacktrace
+        run: bash ./gradlew assembleDebug --stacktrace
 
       - name: 🚀 Compiler l'APK Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'release' || inputs.build_type == 'both' }}
-        run: ./gradlew assembleRelease --stacktrace
+        run: bash ./gradlew assembleRelease --stacktrace
 
       - name: 🏷️ Renommer et organiser les APKs générés
         run: |
