@@ -4,11 +4,15 @@ import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -18,7 +22,6 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
-import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -26,6 +29,12 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var fullscreenContainer: FrameLayout
+
+    companion object {
+        private const val TAG = "DramaStreamApp"
+        private const val ASSET_DOMAIN = "appassets.androidplatform.net"
+        private const val LOCAL_ENTRY_URL = "https://$ASSET_DOMAIN/index.html"
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,8 +73,13 @@ class MainActivity : AppCompatActivity() {
         rootLayout.addView(fullscreenContainer)
         setContentView(rootLayout)
 
+        WebView.setWebContentsDebuggingEnabled(true)
+
+        // Configuration de l'AssetLoader pour servir les bundles React/Vite en https://appassets.androidplatform.net/
+        // Résout 100% l'écran noir causé par file:/// et autorise les modules ES (<script type="module">)
         val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .setDomain(ASSET_DOMAIN)
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
 
         webView.settings.apply {
@@ -79,7 +93,8 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            userAgentString = "$userAgentString DramaStreamApp/1.3.0"
+            javaScriptCanOpenWindowsAutomatically = true
+            userAgentString = "$userAgentString DramaStreamMobile/1.3.0"
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -91,12 +106,32 @@ class MainActivity : AppCompatActivity() {
                 return assetLoader.shouldInterceptRequest(uri)
             }
 
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                Log.e(TAG, "WebResourceError: ${error?.description} on ${request?.url}")
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                Log.d(TAG, "Chargement page: $url")
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                Log.d(TAG, "Page chargée avec succès: $url")
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                Log.d(TAG, "[Console] ${consoleMessage?.message()} (${consoleMessage?.sourceId()}:${consoleMessage?.lineNumber()})")
+                return super.onConsoleMessage(consoleMessage)
+            }
+
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (customView != null) {
                     callback?.onCustomViewHidden()
@@ -134,19 +169,8 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Si les assets www existent en local, charger file:///android_asset/www/index.html
-        val hasLocalBundle = try {
-            assets.list("www")?.isNotEmpty() == true
-        } catch (_: Exception) {
-            false
-        }
-
-        if (hasLocalBundle) {
-            webView.loadUrl("file:///android_asset/www/index.html")
-        } else {
-            // Fallback sur le serveur de dev ou URL configurée
-            webView.loadUrl("https://app.dramastream.internal/")
-        }
+        // Charger directement l'application via le domaine virtuel sécurisé AssetLoader
+        webView.loadUrl(LOCAL_ENTRY_URL)
     }
 
     override fun onResume() {

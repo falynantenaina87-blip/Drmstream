@@ -1,4 +1,4 @@
-name: Build Android APK (Robot Drama Stream)
+name: Build Android APK (Release Drama Stream)
 
 on:
   push:
@@ -13,15 +13,6 @@ on:
       - master
   workflow_dispatch:
     inputs:
-      build_type:
-        description: 'Type de build APK'
-        required: true
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - debug
-          - release
       create_release:
         description: 'Créer une GitHub Release avec l’APK ?'
         required: false
@@ -33,8 +24,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: 🤖 Compiler l’APK Drama Stream
+  build-release:
+    name: 🤖 Compiler l’APK Release
     runs-on: ubuntu-latest
 
     steps:
@@ -51,11 +42,12 @@ jobs:
           npm ci || npm install
           npm run build
 
-      - name: 📂 Synchroniser les fichiers web dans les assets Android
+      - name: 📂 Synchroniser les bundles web dans les assets Android
         run: |
-          mkdir -p app/src/main/assets/www
-          cp -r dist/* app/src/main/assets/www/
-          ls -la app/src/main/assets/www/
+          mkdir -p app/src/main/assets
+          rm -rf app/src/main/assets/*
+          cp -r dist/* app/src/main/assets/
+          ls -la app/src/main/assets/
 
       - name: ☕ Configurer Java JDK 17
         uses: actions/setup-java@v4
@@ -73,46 +65,37 @@ jobs:
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
 
-      - name: 🔨 Compiler l'APK Debug
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
-        run: bash ./gradlew assembleDebug --stacktrace
-
-      - name: 🚀 Compiler l'APK Release
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'release' || inputs.build_type == 'both' }}
+      - name: 🚀 Compiler l'APK Release uniquement
         run: bash ./gradlew assembleRelease --stacktrace
 
-      - name: 🏷️ Renommer et organiser les APKs générés
+      - name: 🏷️ Organiser l'APK Release pour le téléchargement
         run: |
-          mkdir -p output-apks
-          if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk output-apks/DramaStream-debug.apk
-          fi
+          mkdir -p output-apk
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
-            cp app/build/outputs/apk/release/app-release.apk output-apks/DramaStream-release.apk
+            cp app/build/outputs/apk/release/app-release.apk output-apk/DramaStream-release.apk
           elif [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
-            cp app/build/outputs/apk/release/app-release-unsigned.apk output-apks/DramaStream-release.apk
+            cp app/build/outputs/apk/release/app-release-unsigned.apk output-apk/DramaStream-release.apk
           fi
-          ls -lh output-apks/
+          ls -lh output-apk/
 
-      - name: 📤 Téléverser les APKs en Artefact GitHub (Téléchargement direct)
+      - name: 📤 Téléverser l'APK Release en Artefact GitHub (Téléchargement direct)
         uses: actions/upload-artifact@v4
         with:
-          name: DramaStream-APKs
-          path: output-apks/*.apk
+          name: DramaStream-Release-APK
+          path: output-apk/*.apk
           retention-days: 30
           if-no-files-found: error
 
-      - name: 🌟 Publier la Release GitHub avec les APKs (si tag ou demandé)
+      - name: 🌟 Publier la Release GitHub avec l’APK (si tag v* ou demandé)
         if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true }}
         uses: softprops/action-gh-release@v2
         with:
-          files: output-apks/*.apk
+          files: output-apk/*.apk
           name: Drama Stream ${{ github.ref_name }}
           body: |
-            ## 🎬 Drama Stream — Version Mobile Android
-            Téléchargez l'application Android **Drama Stream** (.apk) ci-dessous :
-            - **DramaStream-release.apk** : Version optimisée pour l'installation sur smartphones & tablettes Android
-            - **DramaStream-debug.apk** : Version de test
+            ## 🎬 Drama Stream — Version Mobile Android (Release)
+            Téléchargez l'application Android **Drama Stream** prête à être installée :
+            - **DramaStream-release.apk**
           draft: false
           prerelease: false
         env:
