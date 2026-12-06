@@ -64,8 +64,9 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      - name: 📱 Configurer le SDK Android
-        uses: android-actions/setup-android@v3
+      - name: 📱 Accepter les licences du SDK Android
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses 2>/dev/null || yes | sdkmanager --licenses 2>/dev/null || true
 
       - name: 🔑 Donner les droits d’exécution à Gradle
         run: chmod +x gradlew
