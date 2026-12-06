@@ -1,0 +1,539 @@
+import {
+  DownloadQuality,
+  EpisodeQualityState,
+  GroupedEpisode,
+  LanguageCode,
+  MergedLecteur
+} from '../types';
+
+export interface RobotDetectedStream {
+  lecteurId: string;
+  serverName: string;
+  language: string;
+  iframeUrl: string;
+  streamUrl: string;
+  qualities: DownloadQuality[];
+  isDirectFile: boolean;
+  isAdaptive: boolean;
+  contentLength?: number;
+  reachable: boolean;
+  statut?: 'actif' | 'mort';
+  fromDeadLink?: boolean;
+}
+
+export interface EpisodeDetectionResult {
+  qualities: DownloadQuality[];
+  results: RobotDetectedStream[];
+  bestStream: RobotDetectedStream | null;
+  robotsUsed: number;
+}
+
+interface CacheEntry {
+  expiresAt: number;
+  detectedAt: number;
+  result: EpisodeDetectionResult;
+}
+
+const DETECTION_TTL_MS = 15 * 60 * 1000;
+const TOKENIZED_STREAM_TTL_MS = 2 * 60 * 1000;
+const NON_TOKENIZED_FRESH_MS = 5 * 60 * 1000;
+const detectionCache = new Map<string, CacheEntry>();
+const inFlightDetections = new Map<string, Promise<EpisodeDetectionResult>>();
+
+const EXPIRING_TOKEN_PATTERNS = [
+  'token=',
+  'expires=',
+  'expiry=',
+  'md5=',
+  'sig=',
+  'hash=',
+  '&e=',
+  '?e=',
+  '&st=',
+  '?st=',
+  'get_video'
+];
+
+export function hasExpiringTokenUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const lower = url.trim().toLowerCase();
+  return EXPIRING_TOKEN_PATTERNS.some(p => lower.includes(p));
+}
+
+export function isStreamEntryExpired(
+  detectedAt: number | undefined,
+  streamUrl?: string | null,
+  now: number = Date.now()
+): boolean {
+  if (!streamUrl) return true;
+  if (!detectedAt) return hasExpiringTokenUrl(streamUrl);
+  const maxAge = hasExpiringTokenUrl(streamUrl)
+    ? TOKENIZED_STREAM_TTL_MS
+    : NON_TOKENIZED_FRESH_MS;
+  return now - detectedAt > maxAge;
+}
+
+const AD_DECOY_PATTERNS = [
+  'vast',
+  'vmap',
+  'vpaid',
+  'preroll',
+  'midroll',
+  'postroll',
+  'doubleclick',
+  'googlesyndication',
+  'googleadservices',
+  'imasdk',
+  'popads',
+  'popcash',
+  'popunder',
+  'adsterra',
+  'exoclick',
+  'exosrv',
+  'tsyndicate',
+  'realsrv',
+  'magsrv',
+  'juicyads',
+  'propellerads',
+  'hilltopads',
+  'admaven',
+  'monetag',
+  'clickadu',
+  'trafficjunky',
+  'traffichunt',
+  'teads.tv',
+  'taboola',
+  'outbrain',
+  'mgid',
+  'adnxs',
+  'rubiconproject',
+  'pubmatic',
+  'openx',
+  'adform',
+  'criteo',
+  'spotx',
+  'springserve',
+  'blank.mp4',
+  'empty.mp4',
+  'sample.mp4',
+  'dummy.mp4',
+  'fake.mp4',
+  'intro.mp4',
+  '/ads/',
+  '/ad/',
+  'ad.m3u8',
+  'ads.m3u8',
+  'adserver',
+  'adservice',
+  '/cdn-cgi/challenge-platform',
+  'challenges.cloudflare.com',
+  'cloudflareinsights.com'
+];
+
+export function isLikelyDecoyUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return AD_DECOY_PATTERNS.some(p => lower.includes(p));
+}
+
+const QUALITY_ORDER: Record<DownloadQuality, number> = {
+  Auto: -1,
+  '1080p': 0,
+  '720p': 1,
+  '480p': 2,
+  '360p': 3,
+  '240p': 4
+};
+
+export function sortQualitiesDesc(qualities: DownloadQuality[]): DownloadQuality[] {
+  return Array.from(new Set(qualities.filter(q => q !== 'Auto'))).sort(
+    (a, b) => QUALITY_ORDER[a] - QUALITY_ORDER[b]
+  );
+}
+
+export function extractQualitiesFromLabel(text: string): DownloadQuality[] {
+  const found = new Set<DownloadQuality>();
+  const upper = text.toUpperCase();
+  if (upper.includes('1080') || upper.includes('FHD') || upper.includes('FULL HD')) found.add('1080p');
+  if (upper.includes('720') || (upper.includes('HD') && !upper.includes('FHD'))) found.add('720p');
+  if (upper.includes('480') || upper.includes('SD')) found.add('480p');
+  if (upper.includes('360')) found.add('360p');
+  if (upper.includes('240')) found.add('240p');
+  return sortQualitiesDesc(Array.from(found));
+}
+
+function isDirectFileUrl(url: string): boolean {
+  const clean = url.toLowerCase().split('?')[0].split('#')[0];
+  return (
+    clean.endsWith('.mp4') ||
+    clean.endsWith('.webm') ||
+    clean.endsWith('.m4v') ||
+    clean.endsWith('.mkv') ||
+    clean.endsWith('.mov') ||
+    url.toLowerCase().includes('videoplayback')
+  );
+}
+
+function isAdaptiveUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return lower.includes('.m3u8') || lower.includes('.mpd');
+}
+
+/**
+ * Construit le pool complet de candidats en incluant TOUJOURS les liens actifs ET les liens signalés morts
+ * (les actifs prioritaires devant, suivis des liens morts), afin de détecter des flux même sur liens morts.
+ */
+export function buildOrderedCandidatePool(
+  lecteurs: MergedLecteur[],
+  languageFilter?: LanguageCode | null
+): MergedLecteur[] {
+  const valid = lecteurs.filter(l => l.url_iframe.trim() && !isLikelyDecoyUrl(l.url_iframe));
+  const active = valid.filter(l => l.statut === 'actif');
+  const dead = valid.filter(l => l.statut !== 'actif');
+
+  const sortByLanguagePref = (list: MergedLecteur[]) =>
+    languageFilter
+      ? [...list.filter(l => l.langue === languageFilter), ...list.filter(l => l.langue !== languageFilter)]
+      : list;
+
+  const combined = [...sortByLanguagePref(active), ...sortByLanguagePref(dead)];
+  const seenUrls = new Set<string>();
+  const deduped: MergedLecteur[] = [];
+  for (const item of combined) {
+    const normalized = item.url_iframe.trim();
+    if (seenUrls.has(normalized)) continue;
+    seenUrls.add(normalized);
+    deduped.push(item);
+  }
+  return deduped;
+}
+
+export function selectBestStreamForQuality(
+  results: RobotDetectedStream[],
+  targetQuality: DownloadQuality = 'Auto',
+  preferDirectFile = false,
+  languageFilter?: LanguageCode | null
+): RobotDetectedStream | null {
+  const cleanResults = results.filter(r => !isLikelyDecoyUrl(r.streamUrl));
+  if (cleanResults.length === 0) return null;
+
+  const reachablePool = cleanResults.some(r => r.reachable)
+    ? cleanResults.filter(r => r.reachable)
+    : cleanResults;
+
+  const langPool =
+    languageFilter && reachablePool.some(r => r.language === languageFilter)
+      ? reachablePool.filter(r => r.language === languageFilter)
+      : reachablePool;
+
+  const pool =
+    preferDirectFile && langPool.some(r => r.isDirectFile)
+      ? langPool.filter(r => r.isDirectFile)
+      : langPool;
+
+  if (targetQuality === 'Auto') {
+    return pool[0] || langPool[0] || cleanResults[0];
+  }
+
+  const exactMatch = pool.find(r => r.qualities.includes(targetQuality));
+  if (exactMatch) return exactMatch;
+
+  const targetRank = QUALITY_ORDER[targetQuality];
+  const scored = [...pool].sort((a, b) => {
+    const aBest = a.qualities.length > 0 ? Math.min(...a.qualities.map(q => Math.abs(QUALITY_ORDER[q] - targetRank))) : 99;
+    const bBest = b.qualities.length > 0 ? Math.min(...b.qualities.map(q => Math.abs(QUALITY_ORDER[q] - targetRank))) : 99;
+    return aBest - bBest;
+  });
+  return scored[0] || cleanResults[0];
+}
+
+function buildFallbackFromLecteurs(
+  lecteurs: MergedLecteur[],
+  targetQuality: DownloadQuality,
+  preferDirectFile: boolean,
+  languageFilter?: LanguageCode | null
+): EpisodeDetectionResult {
+  const candidates = buildOrderedCandidatePool(lecteurs, languageFilter);
+
+  const results: RobotDetectedStream[] = candidates
+    .map(l => {
+      const qList = extractQualitiesFromLabel(`${l.qualite} ${l.nom_serveur}`);
+      const url = l.url_iframe.trim();
+      const direct = isDirectFileUrl(url);
+      const adaptive = isAdaptiveUrl(url);
+      return {
+        lecteurId: l.id,
+        serverName: l.nom_serveur,
+        language: l.langue,
+        iframeUrl: url,
+        streamUrl: url,
+        qualities: qList.length > 0 ? qList : ['720p', '480p'],
+        isDirectFile: direct,
+        isAdaptive: adaptive,
+        reachable: direct || adaptive,
+        statut: l.statut,
+        fromDeadLink: l.statut === 'mort'
+      };
+    });
+
+  // En mode téléchargement direct, ne jamais retenir une simple page HTML/Cloudflare comme flux direct
+  const playableFallback = preferDirectFile
+    ? results.filter(r => r.isDirectFile || r.isAdaptive)
+    : results;
+
+  const qualities = sortQualitiesDesc(results.flatMap(r => r.qualities));
+  const bestStream =
+    playableFallback.length > 0
+      ? selectBestStreamForQuality(playableFallback, targetQuality, preferDirectFile, languageFilter)
+      : null;
+
+  return {
+    qualities,
+    results: playableFallback,
+    bestStream,
+    robotsUsed: candidates.length
+  };
+}
+
+export function getCachedEpisodeQualities(episodeKey: string): EpisodeQualityState | null {
+  const entry = detectionCache.get(episodeKey);
+  if (!entry || entry.expiresAt < Date.now()) {
+    return null;
+  }
+  return {
+    status: entry.result.qualities.length > 0 ? 'ready' : 'unavailable',
+    qualities: entry.result.qualities,
+    bestStreamUrl: entry.result.bestStream?.streamUrl,
+    resolvedServerName: entry.result.bestStream?.serverName,
+    resolvedLanguage: entry.result.bestStream?.language as LanguageCode | undefined,
+    isDirectFile: entry.result.bestStream?.isDirectFile
+  };
+}
+
+export async function detectStreamsFromLecteurs(
+  cacheKey: string,
+  lecteurs: MergedLecteur[],
+  options: {
+    targetQuality?: DownloadQuality;
+    preferDirectFile?: boolean;
+    languageFilter?: LanguageCode | null;
+    maxRobots?: number;
+    signal?: AbortSignal;
+    forceRefresh?: boolean;
+  } = {}
+): Promise<EpisodeDetectionResult> {
+  const {
+    targetQuality = 'Auto',
+    preferDirectFile = false,
+    languageFilter = null,
+    maxRobots = 12,
+    signal,
+    forceRefresh = false
+  } = options;
+
+  if (!forceRefresh) {
+    const cached = detectionCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      const best = selectBestStreamForQuality(
+        cached.result.results,
+        targetQuality,
+        preferDirectFile,
+        languageFilter
+      );
+      const chosenUrl = best?.streamUrl || cached.result.bestStream?.streamUrl;
+      if (!preferDirectFile || !isStreamEntryExpired(cached.detectedAt, chosenUrl)) {
+        return {
+          ...cached.result,
+          bestStream: best || cached.result.bestStream
+        };
+      }
+    }
+  } else {
+    detectionCache.delete(cacheKey);
+  }
+
+  const inflightKey = `${cacheKey}::${languageFilter || 'ALL'}::${preferDirectFile ? 'D' : 'A'}::${forceRefresh ? 'R' : 'C'}`;
+  const existingFlight = inFlightDetections.get(inflightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  // Inclure systématiquement les liens actifs ET les liens marqués 'mort' pour inspecter tous les lecteurs disponibles
+  const candidatePool = buildOrderedCandidatePool(lecteurs, languageFilter);
+
+  if (candidatePool.length === 0) {
+    return { qualities: [], results: [], bestStream: null, robotsUsed: 0 };
+  }
+
+  const runDetection = async (): Promise<EpisodeDetectionResult> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch('/api/detect-streams', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            candidates: candidatePool.slice(0, 24).map(l => ({
+              id: l.id,
+              nom_serveur: l.nom_serveur,
+              url_iframe: l.url_iframe,
+              langue: l.langue,
+              qualite: l.qualite,
+              statut: l.statut
+            })),
+            targetQuality,
+            maxRobots: Math.max(maxRobots, 12),
+            preferDirectFile
+          })
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = (await response.json()) as {
+          availableQualities?: DownloadQuality[];
+          results?: RobotDetectedStream[];
+          bestStream?: RobotDetectedStream | null;
+          robotsUsed?: number;
+        };
+
+        const rawServerResults = Array.isArray(data.results) ? data.results : [];
+        const serverResults = rawServerResults.filter(r => !isLikelyDecoyUrl(r.streamUrl));
+        if (serverResults.length > 0) {
+          const qualities = sortQualitiesDesc(
+            Array.isArray(data.availableQualities) && data.availableQualities.length > 0
+              ? data.availableQualities
+              : serverResults.flatMap(r => r.qualities)
+          );
+          const bestStream =
+            selectBestStreamForQuality(serverResults, targetQuality, preferDirectFile, languageFilter) ||
+            data.bestStream ||
+            serverResults[0];
+
+          const finalResult: EpisodeDetectionResult = {
+            qualities,
+            results: serverResults,
+            bestStream,
+            robotsUsed: data.robotsUsed || candidatePool.length
+          };
+          const now = Date.now();
+          const ttl = hasExpiringTokenUrl(bestStream?.streamUrl)
+            ? TOKENIZED_STREAM_TTL_MS
+            : DETECTION_TTL_MS;
+          detectionCache.set(cacheKey, {
+            expiresAt: now + ttl,
+            detectedAt: now,
+            result: finalResult
+          });
+          return finalResult;
+        }
+        break;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') {
+          throw err;
+        }
+        if (attempt === 0) {
+          await new Promise(r => setTimeout(r, 250));
+          continue;
+        }
+      }
+    }
+
+    const fallbackResult = buildFallbackFromLecteurs(
+      candidatePool,
+      targetQuality,
+      preferDirectFile,
+      languageFilter
+    );
+    const now = Date.now();
+    detectionCache.set(cacheKey, {
+      expiresAt: now + TOKENIZED_STREAM_TTL_MS,
+      detectedAt: now,
+      result: fallbackResult
+    });
+    return fallbackResult;
+  };
+
+  const promise = runDetection().finally(() => {
+    inFlightDetections.delete(inflightKey);
+  });
+  inFlightDetections.set(inflightKey, promise);
+  return promise;
+}
+
+export async function detectEpisodeStreamsAndQualities(
+  episode: GroupedEpisode,
+  options: {
+    targetQuality?: DownloadQuality;
+    preferDirectFile?: boolean;
+    languageFilter?: LanguageCode | null;
+    maxRobots?: number;
+    signal?: AbortSignal;
+    hydrateLecteurs?: (ep: GroupedEpisode) => Promise<GroupedEpisode>;
+  } = {}
+): Promise<EpisodeDetectionResult> {
+  let targetEp = episode;
+  if (!targetEp.lecteursLoaded && targetEp.lecteurs.length === 0 && options.hydrateLecteurs) {
+    targetEp = await options.hydrateLecteurs(targetEp);
+  }
+  return detectStreamsFromLecteurs(targetEp.key, targetEp.lecteurs, options);
+}
+
+export async function probeEpisodesQualitiesPool(
+  episodes: GroupedEpisode[],
+  options: {
+    concurrency?: number;
+    signal?: AbortSignal;
+    hydrateLecteurs?: (ep: GroupedEpisode) => Promise<GroupedEpisode>;
+    onEpisodeUpdate: (episodeKey: string, state: EpisodeQualityState) => void;
+  }
+): Promise<void> {
+  const { concurrency = 4, signal, hydrateLecteurs, onEpisodeUpdate } = options;
+  if (episodes.length === 0) return;
+
+  const toProbe: GroupedEpisode[] = [];
+  for (const ep of episodes) {
+    const cached = getCachedEpisodeQualities(ep.key);
+    if (cached) {
+      onEpisodeUpdate(ep.key, cached);
+    } else {
+      onEpisodeUpdate(ep.key, { status: 'detecting', qualities: [] });
+      toProbe.push(ep);
+    }
+  }
+
+  if (toProbe.length === 0) return;
+
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, toProbe.length) }, async () => {
+    while (cursor < toProbe.length) {
+      if (signal?.aborted) return;
+      const idx = cursor++;
+      const ep = toProbe[idx];
+      try {
+        const res = await detectEpisodeStreamsAndQualities(ep, {
+          maxRobots: 8,
+          signal,
+          hydrateLecteurs
+        });
+        if (signal?.aborted) return;
+        onEpisodeUpdate(ep.key, {
+          status: res.qualities.length > 0 ? 'ready' : 'unavailable',
+          qualities: res.qualities,
+          bestStreamUrl: res.bestStream?.streamUrl,
+          resolvedServerName: res.bestStream?.serverName,
+          resolvedLanguage: res.bestStream?.language as LanguageCode | undefined,
+          isDirectFile: res.bestStream?.isDirectFile
+        });
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        onEpisodeUpdate(ep.key, {
+          status: 'unavailable',
+          qualities: extractQualitiesFromLabel(ep.lecteurs.map(l => l.qualite).join(' '))
+        });
+      }
+    }
+  });
+
+  await Promise.all(workers);
+}

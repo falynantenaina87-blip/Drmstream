@@ -1,0 +1,17 @@
+<svg viewBox="0 0 108 108" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="dramaGrad" x1="26" y1="20" x2="84" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#E11D48" />
+      <stop offset="100%" stop-color="#BE123C" />
+    </linearGradient>
+  </defs>
+  <rect width="108" height="108" rx="24" fill="#0D0F16" />
+  <path
+    fill-rule="evenodd"
+    clip-rule="evenodd"
+    d="M28 22H56C73.6731 22 86 34.3269 86 54C86 73.6731 73.6731 86 56 86H28V22ZM42 35V73H55C65.4934 73 72 65.8366 72 54C72 42.1634 65.4934 35 55 35H42Z"
+    fill="url(#dramaGrad)"
+  />
+  <path d="M51 44L66 54L51 64V44Z" fill="#FB7185" />
+</svg>
