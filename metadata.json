@@ -1,6 +1,6 @@
 {
-  "name": "Animstream — Streaming & Hors-Ligne Animés",
-  "description": "Regardez et téléchargez vos animés préférés en VF et VOSTFR sur Animstream, en ligne et hors connexion.",
+  "name": "Drama Stream — Streaming & Hors-Ligne Dramas",
+  "description": "Regardez et téléchargez vos dramas préférés en VF et VOSTFR sur Drama Stream, en ligne et hors connexion.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
